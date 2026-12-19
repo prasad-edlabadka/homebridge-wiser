@@ -4,9 +4,9 @@ import { WiserDevice, GroupSetEvent } from '../models';
 import type { MatterAccessory } from 'homebridge';
 
 export class WiserMatterAC extends BaseMatterAccessory {
-  protected level = 0;
-  protected temperature = 22;
-  protected fan = 0;
+  protected level: number;
+  protected temperature: number;
+  protected fan: number;
 
   private temperatureConverstion = {
     '16': 15, '18': 17, '20': 20, '22': 22, '24': 25, '26': 28, '28': 30,
@@ -24,44 +24,53 @@ export class WiserMatterAC extends BaseMatterAccessory {
   ) {
     const displayName = typeof device.name !== 'undefined' ? device.name : `AC ${device.id}`;
     const serialNumber = `${device.id}`.padStart(4, '0');
+    const matter = platform.api.matter!;
+    const deviceType = matter.deviceTypes.Thermostat;
+    // Older Homebridge versions supply a thermostat behavior that needs preset defaults.
+    // Newer versions compose a cooling-only behavior from the declared setpoint.
+    const presetDefaults = 'thermostat' in deviceType.behaviors ? {
+      presetTypes: [{
+        presetScenario: matter.types.Thermostat.PresetScenario.Occupied,
+        numberOfPresets: 1,
+        presetTypeFeatures: { automatic: false, supportsNames: false },
+      }],
+      numberOfPresets: 1,
+      presets: [],
+      activePresetHandle: null,
+    } : {};
+    const cachedThermostat = existingAccessory?.clusters?.thermostat;
+    const occupiedCoolingSetpoint = cachedThermostat?.occupiedCoolingSetpoint ?? 2200;
+    const systemMode = cachedThermostat?.systemMode === 3 ? 3 : 0;
+    const fanControl = {
+      fanMode: matter.types.FanControl.FanMode.Off,
+      fanModeSequence: matter.types.FanControl.FanModeSequence.OffHigh,
+      percentSetting: 0,
+      percentCurrent: 0,
+      ...existingAccessory?.clusters?.fanControl,
+    };
 
-    super(platform, device, existingAccessory || {
+    super(platform, device, {
       UUID: uuid!,
       displayName,
-      deviceType: platform.api.matter!.deviceTypes.Thermostat,
       serialNumber,
       manufacturer: 'Mitsubishi Electric',
       model: 'Wide & Long',
       firmwareRevision: '1.0.0',
       hardwareRevision: '1.0.0',
+      ...existingAccessory,
+      deviceType,
       clusters: {
+        ...existingAccessory?.clusters,
         thermostat: {
-          externalMeasuredIndoorTemperature: 2200,
-          occupiedCoolingSetpoint: 2200,
-          minCoolSetpointLimit: 1600,
-          maxCoolSetpointLimit: 2800,
+          externalMeasuredIndoorTemperature: cachedThermostat?.externalMeasuredIndoorTemperature ?? occupiedCoolingSetpoint,
+          occupiedCoolingSetpoint,
+          minCoolSetpointLimit: cachedThermostat?.minCoolSetpointLimit ?? 1600,
+          maxCoolSetpointLimit: cachedThermostat?.maxCoolSetpointLimit ?? 2800,
           controlSequenceOfOperation: 0,
-          systemMode: 0,
-          presetTypes: [
-            {
-              presetScenario: platform.api.matter!.types.Thermostat.PresetScenario.Occupied,
-              numberOfPresets: 1,
-              presetTypeFeatures: {
-                automatic: false,
-                supportsNames: false,
-              },
-            },
-          ],
-          numberOfPresets: 1,
-          presets: [],
-          activePresetHandle: null,
-        } as any,
-        fanControl: {
-          fanMode: platform.api.matter!.types.FanControl.FanMode.Off,
-          fanModeSequence: platform.api.matter!.types.FanControl.FanModeSequence.OffHigh,
-          percentSetting: 0,
-          percentCurrent: 0,
+          systemMode,
+          ...presetDefaults,
         },
+        fanControl,
       },
       handlers: {
         thermostat: {
@@ -75,52 +84,9 @@ export class WiserMatterAC extends BaseMatterAccessory {
       },
     });
 
-    if (existingAccessory) {
-      this.deviceType = platform.api.matter!.deviceTypes.Thermostat;
-      existingAccessory.handlers = {
-        thermostat: {
-          systemModeChange: async (request) => this.handleSystemModeChange(request),
-          occupiedCoolingSetpointChange: async (request) => this.handleCoolingSetpointChange(request),
-        },
-        fanControl: {
-          fanModeChange: async (request) => this.handleFanModeChange(request),
-          percentSettingChange: async (request) => this.handlePercentSettingChange(request),
-        },
-      };
-      this.handlers = existingAccessory.handlers;
-    }
-
-    // Initialize state
-    if (!existingAccessory) {
-      this.level = 10;
-      this.temperature = 22;
-      this.fan = 0;
-
-      if (this.clusters) {
-        if (this.clusters.thermostat) {
-          this.clusters.thermostat.systemMode = this.level === 12 ? 3 : 0;
-          this.clusters.thermostat.occupiedCoolingSetpoint = this.temperature * 100;
-          this.clusters.thermostat.externalMeasuredIndoorTemperature = this.temperature * 100;
-        }
-        if (this.clusters.fanControl) {
-          this.clusters.fanControl.fanMode = this.getFanModeFromWiser(this.fan);
-          this.clusters.fanControl.percentSetting = this.fan * 33;
-          this.clusters.fanControl.percentCurrent = this.fan * 33;
-        }
-      }
-    } else {
-      if (this.clusters) {
-        if (this.clusters.thermostat?.systemMode !== undefined) {
-          this.level = this.clusters.thermostat.systemMode === 3 ? 12 : 10;
-        }
-        if (this.clusters.thermostat?.occupiedCoolingSetpoint !== undefined) {
-          this.temperature = Math.round(this.clusters.thermostat.occupiedCoolingSetpoint / 100);
-        }
-        if (this.clusters.fanControl?.percentSetting !== undefined && this.clusters.fanControl.percentSetting !== null) {
-          this.fan = Math.round(this.clusters.fanControl.percentSetting / 33);
-        }
-      }
-    }
+    this.level = systemMode === 3 ? 12 : 10;
+    this.temperature = Math.round(occupiedCoolingSetpoint / 100);
+    this.fan = Math.round((fanControl.percentSetting ?? 0) / 33);
   }
 
   private getFanModeFromWiser(wiserFan: number): number {
